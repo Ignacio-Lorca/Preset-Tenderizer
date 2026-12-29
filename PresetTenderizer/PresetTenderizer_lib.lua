@@ -3,12 +3,13 @@ local M = {}
 
 local LIB_DIR = debug.getinfo(1, "S").source:match("^@(.*[\\/])") or ""
 
-M.VERSION = 5
+M.VERSION = 6
 M.EXT_SECTION = "PresetTenderizer"
 M.LEGACY_EXT_SECTION = "MonitoringSnapshot"
 M.STORAGE_DIR_NAME = "PresetTenderizer"
 M.LEGACY_STORAGE_DIR_NAME = "MonitoringSnapshots"
 M.STORAGE_FILE = "snapshots.json"
+M.CONTROLS_FILE = "controls.json"
 M.USERS_FILE = "users.json"
 M.USERS_SUBDIR = "users"
 M.DEFAULT_USER_ID = "default"
@@ -531,12 +532,38 @@ function M.capture_all_monitor_receives(monitor_tr)
   return receives
 end
 
-function M.capture_snapshot(vocal_tr, instrument_tr, monitor_tr)
+function M.capture_input_track_fx(input_tr, parent_role)
+  if not input_tr then
+    return nil
+  end
+
+  local track_data = M.capture_track_fx(input_tr)
+  if not track_data then
+    return nil
+  end
+
+  track_data.parent_guid = M.get_track_guid(input_tr)
+  track_data.parent_name = M.get_track_name(input_tr)
+  track_data.parent_role = parent_role
+  return track_data
+end
+
+function M.capture_snapshot(vocal_tr, instrument_tr, monitor_tr, vocal_input_tr, instrument_input_tr, user_id)
   if not monitor_tr then
     return nil, "Monitor track is not set."
   end
 
   local tracks = {}
+
+  local vocal_input_data = M.capture_input_track_fx(vocal_input_tr, "vocal_input")
+  if vocal_input_data then
+    table.insert(tracks, vocal_input_data)
+  end
+
+  local instrument_input_data = M.capture_input_track_fx(instrument_input_tr, "instrument_input")
+  if instrument_input_data then
+    table.insert(tracks, instrument_input_data)
+  end
 
   if vocal_tr then
     for _, track_data in ipairs(M.capture_folder_fx_tracks(vocal_tr, "vocal")) do
@@ -569,10 +596,15 @@ function M.capture_snapshot(vocal_tr, instrument_tr, monitor_tr)
     vocal_track_name = vocal_tr and M.get_track_name(vocal_tr) or nil,
     instrument_track_guid = instrument_tr and M.get_track_guid(instrument_tr) or nil,
     instrument_track_name = instrument_tr and M.get_track_name(instrument_tr) or nil,
+    vocal_input_guid = vocal_input_tr and M.get_track_guid(vocal_input_tr) or nil,
+    vocal_input_name = vocal_input_tr and M.get_track_name(vocal_input_tr) or nil,
+    instrument_input_guid = instrument_input_tr and M.get_track_guid(instrument_input_tr) or nil,
+    instrument_input_name = instrument_input_tr and M.get_track_name(instrument_input_tr) or nil,
     monitor_track_guid = M.get_track_guid(monitor_tr),
     monitor_track_name = M.get_track_name(monitor_tr),
     tracks = tracks,
     receives = receives,
+    live_controls = M.capture_live_controls(user_id),
   }
 
   return snapshot, nil
@@ -756,6 +788,11 @@ function M.restore_snapshot(snapshot, opts)
     table.insert(errors, err)
   end
 
+  local control_errors = M.apply_live_controls(snapshot.live_controls, opts.user_id)
+  for _, err in ipairs(control_errors) do
+    table.insert(errors, err)
+  end
+
   reaper.PreventUIRefresh(-1)
   reaper.Undo_EndBlock("Preset Tenderizer: restore", -1)
   reaper.UpdateArrange()
@@ -809,6 +846,383 @@ end
 
 function M.get_user_snapshots_path(user_id)
   return M.get_base_storage_dir() .. "/" .. M.USERS_SUBDIR .. "/" .. user_id .. "/" .. M.STORAGE_FILE
+end
+
+function M.get_user_controls_path(user_id)
+  return M.get_base_storage_dir() .. "/" .. M.USERS_SUBDIR .. "/" .. user_id .. "/" .. M.CONTROLS_FILE
+end
+
+function M.empty_control_map()
+  return {
+    version = M.VERSION,
+    gain_controls = {},
+    balance_controls = {},
+  }
+end
+
+function M.load_control_map(user_id)
+  user_id = user_id or M.get_active_user_id()
+  local path = M.get_user_controls_path(user_id)
+  local file = io.open(path, "rb")
+  if not file then
+    return M.empty_control_map()
+  end
+
+  local raw = file:read("*a")
+  file:close()
+  if not raw or raw == "" then
+    return M.empty_control_map()
+  end
+
+  local ok, decoded = pcall(function()
+    return M.get_json().decode(raw)
+  end)
+  if not ok or type(decoded) ~= "table" then
+    return M.empty_control_map()
+  end
+
+  decoded.gain_controls = decoded.gain_controls or {}
+  decoded.balance_controls = decoded.balance_controls or {}
+  return decoded
+end
+
+function M.save_control_map(map, user_id)
+  user_id = user_id or M.get_active_user_id()
+  local path = M.get_user_controls_path(user_id)
+  M.ensure_storage_dir(path)
+  map = map or M.empty_control_map()
+  map.version = M.VERSION
+  local file = io.open(path, "wb")
+  if not file then
+    return false, "Could not write control map."
+  end
+  file:write(M.get_json().encode(map))
+  file:close()
+  return true
+end
+
+local function match_name_contains(name, needle)
+  if not needle or needle == "" then
+    return true
+  end
+  return tostring(name or ""):lower():find(tostring(needle):lower(), 1, true) ~= nil
+end
+
+function M.resolve_fx_index(tr, fx_match)
+  if not tr or not fx_match then
+    return nil
+  end
+
+  local count = reaper.TrackFX_GetCount(tr)
+  if count < 1 then
+    return nil
+  end
+
+  local want_guid = fx_match.guid
+  if want_guid and want_guid ~= "" then
+    for i = 0, count - 1 do
+      if reaper.TrackFX_GetFXGUID(tr, i) == want_guid then
+        return i
+      end
+    end
+  end
+
+  local needle = fx_match.name_contains
+  if needle and needle ~= "" then
+    for i = 0, count - 1 do
+      local _, name = reaper.TrackFX_GetFXName(tr, i, "")
+      if match_name_contains(name, needle) then
+        return i
+      end
+    end
+  end
+
+  local idx = tonumber(fx_match.index)
+  if idx ~= nil and idx >= 0 and idx < count then
+    return idx
+  end
+
+  return nil
+end
+
+function M.resolve_param_index(tr, fx_idx, param_match)
+  if not tr or fx_idx == nil or not param_match then
+    return nil
+  end
+
+  local count = reaper.TrackFX_GetNumParams(tr, fx_idx)
+  local needle = param_match.name_contains
+  if needle and needle ~= "" then
+    for i = 0, count - 1 do
+      local _, name = reaper.TrackFX_GetParamName(tr, fx_idx, i, "")
+      if match_name_contains(name, needle) then
+        return i
+      end
+    end
+  end
+
+  local idx = tonumber(param_match.index)
+  if idx ~= nil and idx >= 0 and idx < count then
+    return idx
+  end
+
+  return nil
+end
+
+function M.input_track_for_role(role, user_id)
+  local config = M.get_user_config(user_id)
+  if role == "vocal" then
+    return M.find_track_by_guid(config.vocal_input_guid)
+  end
+  if role == "instrument" then
+    return M.find_track_by_guid(config.instrument_input_guid)
+  end
+  return nil
+end
+
+function M.resolve_gain_control(control, user_id)
+  if not control then
+    return nil, nil
+  end
+  local tr = M.input_track_for_role(control.role, user_id)
+  if not tr then
+    return nil, nil
+  end
+  local fx_idx = M.resolve_fx_index(tr, control.fx_match or { index = 0 })
+  return tr, fx_idx
+end
+
+function M.resolve_balance_control(control)
+  if not control or not control.track_guid then
+    return nil, nil, nil
+  end
+  local tr = M.find_track_by_guid(control.track_guid)
+  if not tr then
+    return nil, nil, nil
+  end
+  local fx_idx = M.resolve_fx_index(tr, control.fx_match or { index = 0 })
+  if fx_idx == nil then
+    return tr, nil, nil
+  end
+  local param_idx = M.resolve_param_index(tr, fx_idx, control.param_match or { index = 0 })
+  return tr, fx_idx, param_idx
+end
+
+function M.list_fx_presets(tr, fx_idx)
+  local presets = {}
+  if not tr or fx_idx == nil then
+    return presets
+  end
+
+  local _, current = reaper.TrackFX_GetPreset(tr, fx_idx, "")
+  local idx, count = reaper.TrackFX_GetPresetIndex(tr, fx_idx)
+  count = tonumber(count) or 0
+  idx = tonumber(idx) or 0
+
+  if count <= 0 then
+    if current and current ~= "" then
+      table.insert(presets, current)
+    end
+    return presets
+  end
+
+  if idx > 0 then
+    reaper.TrackFX_NavigatePresets(tr, fx_idx, -idx)
+  end
+
+  for i = 0, count - 1 do
+    local _, name = reaper.TrackFX_GetPreset(tr, fx_idx, "")
+    if name and name ~= "" then
+      table.insert(presets, name)
+    end
+    if i < count - 1 then
+      reaper.TrackFX_NavigatePresets(tr, fx_idx, 1)
+    end
+  end
+
+  if current and current ~= "" then
+    reaper.TrackFX_SetPreset(tr, fx_idx, current)
+  end
+
+  return presets
+end
+
+function M.list_track_fx_info(tr)
+  local fx_list = {}
+  if not tr then
+    return fx_list
+  end
+
+  for i = 0, reaper.TrackFX_GetCount(tr) - 1 do
+    local _, name = reaper.TrackFX_GetFXName(tr, i, "")
+    local params = {}
+    for p = 0, reaper.TrackFX_GetNumParams(tr, i) - 1 do
+      local _, pname = reaper.TrackFX_GetParamName(tr, i, p, "")
+      table.insert(params, {
+        index = p,
+        name = M.normalize_web_string(pname),
+      })
+    end
+    table.insert(fx_list, {
+      index = i,
+      name = M.normalize_web_string(name),
+      guid = reaper.TrackFX_GetFXGUID(tr, i),
+      presets = M.list_fx_presets(tr, i),
+      params = params,
+    })
+  end
+
+  return fx_list
+end
+
+function M.capture_live_controls(user_id)
+  local map = M.load_control_map(user_id)
+  local gain = {}
+  local balance = {}
+
+  for _, control in ipairs(map.gain_controls or {}) do
+    local tr, fx_idx = M.resolve_gain_control(control, user_id)
+    if tr and fx_idx ~= nil then
+      local _, preset = reaper.TrackFX_GetPreset(tr, fx_idx, "")
+      gain[control.id] = preset or ""
+    end
+  end
+
+  for _, control in ipairs(map.balance_controls or {}) do
+    local tr, fx_idx, param_idx = M.resolve_balance_control(control)
+    if tr and fx_idx ~= nil and param_idx ~= nil then
+      balance[control.id] = reaper.TrackFX_GetParamNormalized(tr, fx_idx, param_idx)
+    end
+  end
+
+  return { gain = gain, balance = balance }
+end
+
+function M.apply_live_controls(live_controls, user_id)
+  local errors = {}
+  if not live_controls then
+    return errors
+  end
+
+  local map = M.load_control_map(user_id)
+
+  for _, control in ipairs(map.gain_controls or {}) do
+    local preset = live_controls.gain and live_controls.gain[control.id]
+    if preset and preset ~= "" then
+      local tr, fx_idx = M.resolve_gain_control(control, user_id)
+      if not tr or fx_idx == nil then
+        table.insert(errors, "Gain control not found: " .. tostring(control.label or control.id))
+      else
+        reaper.TrackFX_SetPreset(tr, fx_idx, preset)
+      end
+    end
+  end
+
+  for _, control in ipairs(map.balance_controls or {}) do
+    local value = live_controls.balance and live_controls.balance[control.id]
+    if value ~= nil then
+      local tr, fx_idx, param_idx = M.resolve_balance_control(control)
+      if not tr or fx_idx == nil or param_idx == nil then
+        table.insert(errors, "Balance control not found: " .. tostring(control.label or control.id))
+      else
+        reaper.TrackFX_SetParamNormalized(tr, fx_idx, param_idx, tonumber(value) or 0)
+      end
+    end
+  end
+
+  return errors
+end
+
+function M.set_gain_preset(control_id, preset_name, user_id)
+  local map = M.load_control_map(user_id)
+  for _, control in ipairs(map.gain_controls or {}) do
+    if control.id == control_id then
+      local tr, fx_idx = M.resolve_gain_control(control, user_id)
+      if not tr or fx_idx == nil then
+        return false, "Gain FX not found for " .. tostring(control.label or control_id)
+      end
+      if not reaper.TrackFX_SetPreset(tr, fx_idx, preset_name or "") then
+        return false, "Could not set preset '" .. tostring(preset_name) .. "'."
+      end
+      return true
+    end
+  end
+  return false, "Unknown gain control: " .. tostring(control_id)
+end
+
+function M.set_balance_param(control_id, value, user_id)
+  local map = M.load_control_map(user_id)
+  for _, control in ipairs(map.balance_controls or {}) do
+    if control.id == control_id then
+      local tr, fx_idx, param_idx = M.resolve_balance_control(control)
+      if not tr or fx_idx == nil or param_idx == nil then
+        return false, "Balance param not found for " .. tostring(control.label or control_id)
+      end
+      reaper.TrackFX_SetParamNormalized(tr, fx_idx, param_idx, tonumber(value) or 0)
+      return true
+    end
+  end
+  return false, "Unknown balance control: " .. tostring(control_id)
+end
+
+function M.build_live_controls_state(user_id)
+  local map = M.load_control_map(user_id)
+  local gain = {}
+  local balance = {}
+
+  for _, control in ipairs(map.gain_controls or {}) do
+    local tr, fx_idx = M.resolve_gain_control(control, user_id)
+    local entry = {
+      id = control.id,
+      role = control.role,
+      label = M.normalize_web_string(control.label or control.id),
+      resolved = tr ~= nil and fx_idx ~= nil,
+      preset = "",
+      presets = {},
+    }
+    if entry.resolved then
+      local _, preset = reaper.TrackFX_GetPreset(tr, fx_idx, "")
+      entry.preset = M.normalize_web_string(preset)
+      entry.presets = {}
+      for _, name in ipairs(M.list_fx_presets(tr, fx_idx)) do
+        table.insert(entry.presets, M.normalize_web_string(name))
+      end
+    end
+    table.insert(gain, entry)
+  end
+
+  for _, control in ipairs(map.balance_controls or {}) do
+    local tr, fx_idx, param_idx = M.resolve_balance_control(control)
+    local entry = {
+      id = control.id,
+      role = control.role,
+      label = M.normalize_web_string(control.label or control.id),
+      track_guid = control.track_guid,
+      resolved = tr ~= nil and fx_idx ~= nil and param_idx ~= nil,
+      value = 0,
+    }
+    if entry.resolved then
+      entry.value = reaper.TrackFX_GetParamNormalized(tr, fx_idx, param_idx)
+    end
+    table.insert(balance, entry)
+  end
+
+  return {
+    map = map,
+    gain = gain,
+    balance = balance,
+  }
+end
+
+function M.register_bridge_action()
+  local script_path = (LIB_DIR .. "PresetTenderizer_StartWebUI.lua"):gsub("\\", "/")
+  local cmd = reaper.AddRemoveReaScript(true, 0, script_path, true)
+  if cmd and cmd > 0 then
+    reaper.SetProjExtState(0, M.WEB_SECTION, "bridge_action_id", tostring(cmd))
+    return cmd
+  end
+  local existing = tonumber(select(2, reaper.GetProjExtState(0, M.WEB_SECTION, "bridge_action_id"))) or 0
+  return existing > 0 and existing or nil
 end
 
 function M.get_storage_path(user_id)
@@ -979,10 +1393,14 @@ function M.get_user_config(user_id)
   local vocal_key = M.user_config_key(user_id, "vocal_guid")
   local instrument_key = M.user_config_key(user_id, "instrument_guid")
   local monitor_key = M.user_config_key(user_id, "monitor_guid")
+  local vocal_input_key = M.user_config_key(user_id, "vocal_input_guid")
+  local instrument_input_key = M.user_config_key(user_id, "instrument_input_guid")
 
   local vocal_guid = get_ext_value(M.EXT_SECTION, vocal_key)
   local instrument_guid = get_ext_value(M.EXT_SECTION, instrument_key)
   local monitor_guid = get_ext_value(M.EXT_SECTION, monitor_key)
+  local vocal_input_guid = get_ext_value(M.EXT_SECTION, vocal_input_key)
+  local instrument_input_guid = get_ext_value(M.EXT_SECTION, instrument_input_key)
 
   if user_id == M.DEFAULT_USER_ID then
     vocal_guid = vocal_guid
@@ -1001,22 +1419,26 @@ function M.get_user_config(user_id)
     vocal_guid = vocal_guid,
     instrument_guid = instrument_guid,
     monitor_guid = monitor_guid,
+    vocal_input_guid = vocal_input_guid,
+    instrument_input_guid = instrument_input_guid,
   }
 end
 
-function M.set_user_config(user_id, vocal_guid, instrument_guid, monitor_guid)
+function M.set_user_config(user_id, vocal_guid, instrument_guid, monitor_guid, vocal_input_guid, instrument_input_guid)
   user_id = user_id or M.get_active_user_id()
   reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "vocal_guid"), vocal_guid or "")
   reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "instrument_guid"), instrument_guid or "")
   reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "monitor_guid"), monitor_guid or "")
+  reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "vocal_input_guid"), vocal_input_guid or "")
+  reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "instrument_input_guid"), instrument_input_guid or "")
 end
 
 function M.get_config(user_id)
   return M.get_user_config(user_id)
 end
 
-function M.set_config(vocal_guid, instrument_guid, monitor_guid, user_id)
-  M.set_user_config(user_id, vocal_guid, instrument_guid, monitor_guid)
+function M.set_config(vocal_guid, instrument_guid, monitor_guid, user_id, vocal_input_guid, instrument_input_guid)
+  M.set_user_config(user_id, vocal_guid, instrument_guid, monitor_guid, vocal_input_guid, instrument_input_guid)
 end
 
 function M.get_config_tracks(user_id)
@@ -1025,9 +1447,13 @@ function M.get_config_tracks(user_id)
     vocal_tr = M.find_track_by_guid(config.vocal_guid),
     instrument_tr = M.find_track_by_guid(config.instrument_guid),
     monitor_tr = M.find_track_by_guid(config.monitor_guid),
+    vocal_input_tr = M.find_track_by_guid(config.vocal_input_guid),
+    instrument_input_tr = M.find_track_by_guid(config.instrument_input_guid),
     vocal_guid = config.vocal_guid,
     instrument_guid = config.instrument_guid,
     monitor_guid = config.monitor_guid,
+    vocal_input_guid = config.vocal_input_guid,
+    instrument_input_guid = config.instrument_input_guid,
   }
 end
 
@@ -1240,6 +1666,7 @@ function M.delete_user(user_id)
 
   local snapshot_path = M.get_user_snapshots_path(user_id)
   os.remove(snapshot_path)
+  os.remove(M.get_user_controls_path(user_id))
 
   if M.get_active_user_id() == user_id then
     M.set_active_user_id(next_users[1].id)
@@ -1248,6 +1675,8 @@ function M.delete_user(user_id)
   reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "vocal_guid"), "")
   reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "instrument_guid"), "")
   reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "monitor_guid"), "")
+  reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "vocal_input_guid"), "")
+  reaper.SetProjExtState(0, M.EXT_SECTION, M.user_config_key(user_id, "instrument_input_guid"), "")
 
   return true
 end
@@ -1299,7 +1728,14 @@ function M.capture_and_save(name, user_id)
     return false, "Set monitor track before saving."
   end
 
-  local snapshot, err = M.capture_snapshot(tracks.vocal_tr, tracks.instrument_tr, tracks.monitor_tr)
+  local snapshot, err = M.capture_snapshot(
+    tracks.vocal_tr,
+    tracks.instrument_tr,
+    tracks.monitor_tr,
+    tracks.vocal_input_tr,
+    tracks.instrument_input_tr,
+    user_id
+  )
   if not snapshot then
     return false, err
   end
@@ -1313,7 +1749,7 @@ function M.load_and_apply(name, user_id)
     return false, { "Snapshot not found: " .. name }
   end
 
-  local errors = M.restore_snapshot(snapshot)
+  local errors = M.restore_snapshot(snapshot, { user_id = user_id })
   if #errors > 0 then
     return false, errors
   end
@@ -1370,6 +1806,8 @@ function M.snapshot_summary(name, snapshot)
     receive_count = #(snapshot.receives or {}),
     vocal_track_name = snapshot.vocal_track_name,
     instrument_track_name = snapshot.instrument_track_name,
+    vocal_input_name = snapshot.vocal_input_name,
+    instrument_input_name = snapshot.instrument_input_name,
     monitor_track_name = snapshot.monitor_track_name,
   }
 end
@@ -1470,6 +1908,9 @@ function M.build_web_state()
     local vocal_tr = M.find_track_by_guid(config.vocal_guid)
     local instrument_tr = M.find_track_by_guid(config.instrument_guid)
     local monitor_tr = M.find_track_by_guid(config.monitor_guid)
+    local vocal_input_tr = M.find_track_by_guid(config.vocal_input_guid)
+    local instrument_input_tr = M.find_track_by_guid(config.instrument_input_guid)
+    local live_controls = M.build_live_controls_state(user_id)
 
     local snapshots = {}
     for _, name in ipairs(M.list_snapshot_names(store)) do
@@ -1485,19 +1926,27 @@ function M.build_web_state()
         instrument_name = instrument_tr and M.normalize_web_string(M.get_track_name(instrument_tr)) or nil,
         monitor_guid = config.monitor_guid,
         monitor_name = monitor_tr and M.normalize_web_string(M.get_track_name(monitor_tr)) or nil,
+        vocal_input_guid = config.vocal_input_guid,
+        vocal_input_name = vocal_input_tr and M.normalize_web_string(M.get_track_name(vocal_input_tr)) or nil,
+        instrument_input_guid = config.instrument_input_guid,
+        instrument_input_name = instrument_input_tr and M.normalize_web_string(M.get_track_name(instrument_input_tr)) or nil,
       },
       snapshots = snapshots,
       live_fx = {
         vocal = M.list_folder_child_tracks(vocal_tr),
         instrument = M.list_folder_child_tracks(instrument_tr),
       },
+      live_controls = live_controls,
     }
   end
+
+  local bridge_action_id = tonumber(select(2, reaper.GetProjExtState(0, M.WEB_SECTION, "bridge_action_id"))) or 0
 
   return {
     updated_at = os.time(),
     project_name = M.normalize_web_string(proj_name ~= "" and proj_name or "(unsaved)"),
     active_user_id = M.get_active_user_id(),
+    bridge_action_id = bridge_action_id > 0 and bridge_action_id or nil,
     users = users,
     tracks = tracks,
     folder_tracks = folder_tracks,
@@ -1517,6 +1966,7 @@ function M.bump_bridge_generation()
 end
 
 function M.prepare_web_bridge()
+  M.register_bridge_action()
   M.clear_web_response()
   M.clear_web_command()
   M.write_web_state()
@@ -1616,19 +2066,68 @@ local WEB_ACTIONS = {
     response.message = ok and "Musician deleted." or tostring(err)
   end,
   set_config = function(cmd, response)
-    M.set_user_config(resolve_user_id(cmd), cmd.vocal_guid, cmd.instrument_guid, cmd.monitor_guid)
+    M.set_user_config(
+      resolve_user_id(cmd),
+      cmd.vocal_guid,
+      cmd.instrument_guid,
+      cmd.monitor_guid,
+      cmd.vocal_input_guid,
+      cmd.instrument_input_guid
+    )
     response.ok = true
     response.message = "Track configuration saved."
+  end,
+  set_control_map = function(cmd, response)
+    local user_id = resolve_user_id(cmd)
+    local map = {
+      version = M.VERSION,
+      gain_controls = cmd.gain_controls or {},
+      balance_controls = cmd.balance_controls or {},
+    }
+    local ok, err = M.save_control_map(map, user_id)
+    response.ok = ok == true
+    response.message = ok and "Control map saved." or tostring(err)
+  end,
+  list_fx_params = function(cmd, response)
+    local tr = M.find_track_by_guid(cmd.track_guid)
+    if not tr then
+      response.message = "Track not found."
+      return
+    end
+    response.ok = true
+    response.message = "FX list ready."
+    response.data = {
+      track_guid = cmd.track_guid,
+      track_name = M.normalize_web_string(M.get_track_name(tr)),
+      fx = M.list_track_fx_info(tr),
+    }
+  end,
+  set_gain_preset = function(cmd, response)
+    local ok, err = M.set_gain_preset(cmd.control_id, cmd.preset, resolve_user_id(cmd))
+    response.ok = ok == true
+    response.message = ok and "Gain preset applied." or tostring(err)
+  end,
+  set_balance_param = function(cmd, response)
+    local ok, err = M.set_balance_param(cmd.control_id, cmd.value, resolve_user_id(cmd))
+    response.ok = ok == true
+    response.message = ok and "Balance updated." or tostring(err)
   end,
   capture = function(cmd, response)
     local ok, err = M.capture_and_save(cmd.name, resolve_user_id(cmd))
     response.ok = ok == true
-    response.message = ok and ("Captured '" .. cmd.name .. "'.") or tostring(err)
+    response.message = ok and ("Saved '" .. cmd.name .. "'.") or tostring(err)
   end,
   update = function(cmd, response)
     local user_id = resolve_user_id(cmd)
     local tracks = M.get_config_tracks(user_id)
-    local snapshot, err = M.capture_snapshot(tracks.vocal_tr, tracks.instrument_tr, tracks.monitor_tr)
+    local snapshot, err = M.capture_snapshot(
+      tracks.vocal_tr,
+      tracks.instrument_tr,
+      tracks.monitor_tr,
+      tracks.vocal_input_tr,
+      tracks.instrument_input_tr,
+      user_id
+    )
     if not snapshot then
       response.message = tostring(err)
       return

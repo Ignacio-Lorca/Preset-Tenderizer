@@ -13,35 +13,38 @@
       <header class="header">
         <div>
           <h1>Preset Tenderizer</h1>
-          <p class="subtitle">Tenderize vocal and instrument FX for Meat Smoothie live sets</p>
+          <p class="subtitle">Vocal and instrument FX presets for live sets</p>
         </div>
-        <div class="status" id="connectionStatus">
-          <span class="dot"></span>
-          <span class="label">Warming the blender…</span>
+        <div class="header-status">
+          <div class="status" id="connectionStatus">
+            <span class="dot"></span>
+            <span class="label">Connecting…</span>
+          </div>
+          <button id="runBridgeBtn" class="secondary" type="button">Run bridge</button>
         </div>
       </header>
 
       <details class="panel collapsible" id="sectionMusician" open>
-        <summary class="panel-summary"><h2>Kitchen Staff</h2></summary>
+        <summary class="panel-summary"><h2>Musician</h2></summary>
         <div class="panel-body musician-bar">
           <label>
-            Choose
+            Active
             <select id="musicianSelect"></select>
           </label>
-          <button id="manageMusiciansBtn" class="secondary" type="button">Roster</button>
+          <button id="manageMusiciansBtn" class="secondary" type="button">Manage</button>
         </div>
       </details>
 
       <details class="panel collapsible" id="sectionTrackSetup" open>
-        <summary class="panel-summary"><h2>Kitchen layout</h2></summary>
+        <summary class="panel-summary"><h2>Tracks</h2></summary>
         <div class="panel-body">
           <div class="grid three">
             <label>
-              Vocal folder
+              Vocal output
               <select id="vocalTrack"></select>
             </label>
             <label>
-              Instrument folder
+              Instrument output
               <select id="instrumentTrack"></select>
             </label>
             <label>
@@ -49,16 +52,58 @@
               <select id="monitorTrack"></select>
             </label>
           </div>
-          <p class="hint">Pick vocal and instrument folders (FX lives on child tracks inside). Monitor hears the folder tracks.</p>
+          <div class="grid two track-input-row">
+            <label>
+              Vocal input
+              <select id="vocalInputTrack"></select>
+            </label>
+            <label>
+              Instrument input
+              <select id="instrumentInputTrack"></select>
+            </label>
+          </div>
+          <p class="hint">
+            Output folders hold effect children. Input tracks feed those children and hold gain FX.
+          </p>
+
+          <h3 class="section-subhead">Control map</h3>
+          <div class="control-map">
+            <div class="control-map-block">
+              <div class="control-map-head">
+                <strong>Gain presets</strong>
+                <button id="addGainControlBtn" class="secondary" type="button">Add</button>
+              </div>
+              <ul id="gainMapList" class="control-map-list"></ul>
+            </div>
+            <div class="control-map-block">
+              <div class="control-map-head">
+                <strong>Balance knobs</strong>
+                <button id="addBalanceControlBtn" class="secondary" type="button">Add</button>
+              </div>
+              <ul id="balanceMapList" class="control-map-list"></ul>
+            </div>
+            <div class="actions wrap">
+              <button id="saveControlMapBtn" class="primary" type="button">Save map</button>
+            </div>
+          </div>
           <p class="meta" id="projectMeta"></p>
+        </div>
+      </details>
+
+      <details class="panel collapsible" id="sectionLiveControls" open>
+        <summary class="panel-summary"><h2>Live controls</h2></summary>
+        <div class="panel-body">
+          <div id="liveGainControls" class="live-controls-grid"></div>
+          <div id="liveBalanceControls" class="live-controls-grid"></div>
+          <p id="liveControlsEmpty" class="hint">Map gain and balance controls under Tracks.</p>
         </div>
       </details>
 
       <div class="main-grid">
         <details class="panel collapsible" id="sectionSnapshots" open>
           <summary class="panel-summary panel-summary-with-control">
-            <h2>On the menu</h2>
-            <input id="filterInput" type="search" placeholder="Filter the menu…" />
+            <h2>Presets</h2>
+            <input id="filterInput" type="search" placeholder="Filter presets…" />
           </summary>
           <div class="panel-body">
             <ul id="snapshotList" class="snapshot-list"></ul>
@@ -66,7 +111,7 @@
         </details>
 
         <details class="panel collapsible" id="sectionDetails" open>
-          <summary class="panel-summary"><h2>Recipe card</h2></summary>
+          <summary class="panel-summary"><h2>Preset</h2></summary>
           <div class="panel-body">
             <label>
               Preset name
@@ -74,12 +119,12 @@
             </label>
             <div id="snapshotDetails" class="details"></div>
             <div class="actions wrap">
-              <button id="captureBtn">Tenderize</button>
-              <button id="updateBtn" class="secondary">Re-tenderize</button>
-              <button id="loadBtn" class="primary">Serve</button>
-              <button id="deleteBtn" class="danger">Toss batch</button>
-              <button id="renameBtn" class="secondary">Relabel</button>
-              <button id="debugJsonBtn" class="secondary" type="button">Peek inside</button>
+              <button id="captureBtn">Save</button>
+              <button id="updateBtn" class="secondary">Update</button>
+              <button id="loadBtn" class="primary">Load</button>
+              <button id="deleteBtn" class="danger">Delete</button>
+              <button id="renameBtn" class="secondary">Rename</button>
+              <button id="debugJsonBtn" class="secondary" type="button">JSON</button>
             </div>
             <p id="message" class="message" hidden></p>
           </div>
@@ -89,7 +134,7 @@
 
     <footer class="fx-status-bar">
       <div class="fx-status-row">
-        <span id="footerSongLabel" class="fx-status-label">On deck</span>
+        <span id="footerSongLabel" class="fx-status-label">Active</span>
         <div class="fx-status-deck">
           <span id="footerUserName" class="fx-status-user-name">—</span>
           <span class="fx-status-deck-sep" aria-hidden="true">·</span>
@@ -97,11 +142,11 @@
         </div>
       </div>
       <div class="fx-status-row">
-        <span class="fx-status-label">Vocal blend</span>
+        <span class="fx-status-label">Vocal</span>
         <div id="vocalFxNames" class="fx-status-names">—</div>
       </div>
       <div class="fx-status-row">
-        <span class="fx-status-label">Rig blend</span>
+        <span class="fx-status-label">Instrument</span>
         <div id="instrumentFxNames" class="fx-status-names">—</div>
       </div>
     </footer>
@@ -111,14 +156,14 @@
       <div class="modal-panel" role="dialog" aria-labelledby="musiciansModalTitle" aria-modal="true">
         <div class="modal-head">
           <div>
-            <h2 id="musiciansModalTitle">Band roster</h2>
-            <p class="modal-note">Each band member has their own presets and kitchen layout.</p>
+            <h2 id="musiciansModalTitle">Musicians</h2>
+            <p class="modal-note">Each musician has their own presets and track setup.</p>
           </div>
           <button id="musiciansModalClose" class="secondary" type="button" aria-label="Close">Close</button>
         </div>
         <div class="modal-toolbar">
           <label class="musician-add">
-            New band member
+            New musician
             <input id="newMusicianName" type="text" placeholder="e.g. Bass" />
           </label>
           <button id="addMusicianBtn" class="primary" type="button">Add</button>

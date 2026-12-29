@@ -33,6 +33,8 @@ for _, name in ipairs(files) do
   end
 end
 
+PT.register_bridge_action()
+
 -- reaper.ShowConsoleMsg(string.format("Installed %d web file(s) to:\n%s\n", copied, target_dir))
 -- reaper.ShowConsoleMsg("In REAPER: Preferences > Control/OSC/Web > Add > Web browser interface\n")
 -- reaper.ShowConsoleMsg("Preset Tenderizer: select PresetTenderizer.html and use the Access URL shown there.\n")

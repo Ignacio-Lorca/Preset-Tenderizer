@@ -40,6 +40,82 @@ body {
   margin-bottom: 20px;
 }
 
+.header-status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.section-subhead {
+  margin: 18px 0 10px;
+  font-size: 0.95rem;
+  color: var(--text);
+}
+
+.track-input-row {
+  margin-top: 14px;
+}
+
+.control-map {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.control-map-block {
+  border: 1px solid var(--panel-border);
+  border-radius: var(--radius);
+  padding: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.control-map-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.control-map-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.control-map-item {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px;
+  padding: 10px;
+  border: 1px solid var(--panel-border);
+  border-radius: 8px;
+}
+
+.control-map-item .hint {
+  grid-column: 1 / -1;
+}
+
+.live-controls-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.live-control {
+  gap: 8px;
+}
+
+.live-control input[type="range"] {
+  width: 100%;
+}
+
 h1 {
   margin: 0 0 4px;
   font-size: 1.8rem;

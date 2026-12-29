@@ -6,26 +6,28 @@ var commandTimeoutId = null;
 var commandPollId = null;
 
 var COPY = {
-  serve: "Serve",
-  connecting: "Warming the blender…",
-  connected: "Blender running",
-  stale: "Blender stalled — run WebBridge",
-  emptyDetails: "Pick something from the menu or tenderize a new preset",
-  toastPickPresetToLoad: "Pick a preset from the menu first",
-  toastPickPresetToInspect: "Pick a preset from the menu first",
-  toastEnterPresetName: "Name this tender cut",
-  toastPickPresetToUpdate: "Pick a preset from the menu first",
-  toastPickPresetToDelete: "Pick a preset from the menu first",
-  toastPickPresetToRename: "Pick a preset from the menu first",
-  toastEnterMusicianName: "Enter a band member name",
-  metaFxCuts: "FX cuts",
-  metaMonitorPours: "monitor pours",
-  detailsTenderized: "Tenderized",
-  detailsFxCuts: "FX cuts",
-  detailsMonitorPours: "Monitor pours",
-  footerSongLabel: "On deck",
+  serve: "Load",
+  connecting: "Connecting…",
+  connected: "Connected",
+  stale: "Bridge stalled — run WebBridge",
+  emptyDetails: "Select a preset or save a new one",
+  toastPickPresetToLoad: "Pick a preset first",
+  toastPickPresetToInspect: "Pick a preset first",
+  toastEnterPresetName: "Enter a preset name",
+  toastPickPresetToUpdate: "Pick a preset first",
+  toastPickPresetToDelete: "Pick a preset first",
+  toastPickPresetToRename: "Pick a preset first",
+  toastEnterMusicianName: "Enter a musician name",
+  toastBridgeMissing: "Run PresetTenderizer_StartWebUI once from the Actions list, then try again.",
+  toastBridgeStarted: "Bridge start requested.",
+  metaFxCuts: "FX tracks",
+  metaMonitorPours: "monitor receives",
+  detailsTenderized: "Saved",
+  detailsFxCuts: "FX tracks",
+  detailsMonitorPours: "Monitor receives",
+  footerSongLabel: "Active",
   tooltips: {
-    roster: "Open band roster: add, rename, or remove members and their preset collections",
+    roster: "Add, rename, or remove musicians and their preset collections",
     tenderize: "Save current vocal/instrument FX and monitor routing as a new preset",
     retenderize: "Overwrite the selected preset with the current REAPER state",
     serve: "Load this preset into the project (FX chains, track names, monitor receives)",
@@ -33,12 +35,14 @@ var COPY = {
     tossBatch: "Delete the selected preset permanently",
     relabel: "Rename the selected preset",
     peekInside: "View raw JSON for the selected preset (debug)",
-    addMusician: "Add a new band member with their own presets and track layout",
-    musicianRename: "Rename this band member",
-    musicianDelete: "Delete this band member and all their presets",
+    addMusician: "Add a new musician with their own presets and track setup",
+    musicianRename: "Rename this musician",
+    musicianDelete: "Delete this musician and all their presets",
     modalClose: "Close",
     jsonReload: "Reload snapshot JSON from REAPER",
     jsonCopy: "Copy snapshot JSON to the clipboard",
+    runBridge: "Start or restart the REAPER web bridge",
+    saveMap: "Save gain and balance control mapping for this musician",
   },
 };
 
@@ -46,6 +50,8 @@ var state = {
   data: null,
   selectedName: "",
   loadingSnapshot: false,
+  draftMap: null,
+  fxCache: {},
 };
 
 var SESSION_USER_KEY = "pt_session_user_id";
@@ -134,7 +140,18 @@ function initElements() {
   els.vocalTrack = document.getElementById("vocalTrack");
   els.instrumentTrack = document.getElementById("instrumentTrack");
   els.monitorTrack = document.getElementById("monitorTrack");
+  els.vocalInputTrack = document.getElementById("vocalInputTrack");
+  els.instrumentInputTrack = document.getElementById("instrumentInputTrack");
   els.projectMeta = document.getElementById("projectMeta");
+  els.gainMapList = document.getElementById("gainMapList");
+  els.balanceMapList = document.getElementById("balanceMapList");
+  els.addGainControlBtn = document.getElementById("addGainControlBtn");
+  els.addBalanceControlBtn = document.getElementById("addBalanceControlBtn");
+  els.saveControlMapBtn = document.getElementById("saveControlMapBtn");
+  els.liveGainControls = document.getElementById("liveGainControls");
+  els.liveBalanceControls = document.getElementById("liveBalanceControls");
+  els.liveControlsEmpty = document.getElementById("liveControlsEmpty");
+  els.runBridgeBtn = document.getElementById("runBridgeBtn");
   els.filterInput = document.getElementById("filterInput");
   els.snapshotList = document.getElementById("snapshotList");
   els.snapshotName = document.getElementById("snapshotName");
@@ -161,6 +178,7 @@ function initElements() {
   els.instrumentFxNames = document.getElementById("instrumentFxNames");
   els.sectionMusician = document.getElementById("sectionMusician");
   els.sectionTrackSetup = document.getElementById("sectionTrackSetup");
+  els.sectionLiveControls = document.getElementById("sectionLiveControls");
   els.sectionSnapshots = document.getElementById("sectionSnapshots");
   els.sectionDetails = document.getElementById("sectionDetails");
 }
@@ -179,6 +197,8 @@ function applyStaticTooltips() {
     ["jsonModalClose", "modalClose"],
     ["jsonModalReload", "jsonReload"],
     ["jsonModalCopy", "jsonCopy"],
+    ["runBridgeBtn", "runBridge"],
+    ["saveControlMapBtn", "saveMap"],
   ];
   var i, el;
 
@@ -200,6 +220,17 @@ function wwr_onreply(results) {
       continue;
     }
 
+    if (tok[0] === "PROJEXTSTATE" && tok[1] === WEB_SECTION && tok[2] === "bridge_action_id") {
+      if (tok[3] && tok[3] !== "") {
+        state.bridgeActionId = Number(tok[3]) || tok[3];
+        if ((!state.data || !state.data.bridge_action_id) && state.bridgeActionId) {
+          wwr_req(String(state.bridgeActionId));
+          showMessage(COPY.toastBridgeStarted, true);
+        }
+      }
+      continue;
+    }
+
     if (tok[0] === "PROJEXTSTATE" && tok[1] === WEB_SECTION && tok[2] === "state") {
       try {
         payload = parseProjExtJson(tok[3]);
@@ -207,6 +238,9 @@ function wwr_onreply(results) {
           continue;
         }
         state.data = payload;
+        if (payload.bridge_action_id) {
+          state.bridgeActionId = payload.bridge_action_id;
+        }
         age = Math.floor(Date.now() / 1000) - (payload.updated_at || 0);
         setConnection(age < 4, age < 4 ? COPY.connected : COPY.stale);
         render();
@@ -282,7 +316,7 @@ function sendCommand(body) {
     commandTimeoutId = setTimeout(function () {
       if (pendingCommandResolve || pendingCommandReject) {
         clearInterval(commandPollId);
-        reject(new Error("Bridge timed out. Run PresetTenderizer_WebBridge.lua in REAPER."));
+        reject(new Error("Bridge timed out. Use Run bridge, or start PresetTenderizer_StartWebUI in REAPER."));
         pendingCommandResolve = null;
         pendingCommandReject = null;
         pendingCommandId = null;
@@ -521,11 +555,17 @@ function renderDetails() {
   }
 
   els.snapshotDetails.innerHTML =
-    "<div><strong>Vocal:</strong> " +
+    "<div><strong>Vocal output:</strong> " +
     escapeHtml(snap.vocal_track_name || "—") +
     "</div>" +
-    "<div><strong>Instrument:</strong> " +
+    "<div><strong>Instrument output:</strong> " +
     escapeHtml(snap.instrument_track_name || "—") +
+    "</div>" +
+    "<div><strong>Vocal input:</strong> " +
+    escapeHtml(snap.vocal_input_name || "—") +
+    "</div>" +
+    "<div><strong>Instrument input:</strong> " +
+    escapeHtml(snap.instrument_input_name || "—") +
     "</div>" +
     "<div><strong>Monitor:</strong> " +
     escapeHtml(snap.monitor_track_name || "—") +
@@ -574,7 +614,334 @@ function saveTrackConfig() {
     vocal_guid: els.vocalTrack.value,
     instrument_guid: els.instrumentTrack.value,
     monitor_guid: els.monitorTrack.value,
+    vocal_input_guid: els.vocalInputTrack.value,
+    instrument_input_guid: els.instrumentInputTrack.value,
   });
+}
+
+function newControlId(prefix) {
+  return prefix + "_" + Date.now().toString(36) + Math.floor(Math.random() * 1000);
+}
+
+function ensureDraftMap() {
+  var slice = sessionUserSlice();
+  var live = (slice && slice.live_controls) || {};
+  var map = live.map || { gain_controls: [], balance_controls: [] };
+  if (!state.draftMap) {
+    state.draftMap = {
+      gain_controls: JSON.parse(JSON.stringify(map.gain_controls || [])),
+      balance_controls: JSON.parse(JSON.stringify(map.balance_controls || [])),
+    };
+  }
+  return state.draftMap;
+}
+
+function resetDraftMapFromState() {
+  var slice = sessionUserSlice();
+  var live = (slice && slice.live_controls) || {};
+  var map = live.map || { gain_controls: [], balance_controls: [] };
+  state.draftMap = {
+    gain_controls: JSON.parse(JSON.stringify(map.gain_controls || [])),
+    balance_controls: JSON.parse(JSON.stringify(map.balance_controls || [])),
+  };
+}
+
+function trackOptionsHtml(tracks, selectedGuid) {
+  return trackOptions(tracks || [], selectedGuid || "");
+}
+
+function fxOptionsHtml(fxList, selectedIndex) {
+  var html = '<option value="">Select FX…</option>';
+  var i, fx, selected;
+  fxList = fxList || [];
+  for (i = 0; i < fxList.length; i++) {
+    fx = fxList[i];
+    selected = String(fx.index) === String(selectedIndex) ? " selected" : "";
+    html +=
+      '<option value="' +
+      fx.index +
+      '"' +
+      selected +
+      ">" +
+      escapeHtml(fx.name || "FX " + fx.index) +
+      "</option>";
+  }
+  return html;
+}
+
+function paramOptionsHtml(params, selectedIndex) {
+  var html = '<option value="">Select param…</option>';
+  var i, param, selected;
+  params = params || [];
+  for (i = 0; i < params.length; i++) {
+    param = params[i];
+    selected = String(param.index) === String(selectedIndex) ? " selected" : "";
+    html +=
+      '<option value="' +
+      param.index +
+      '"' +
+      selected +
+      ">" +
+      escapeHtml(param.name || "Param " + param.index) +
+      "</option>";
+  }
+  return html;
+}
+
+function loadFxForTrack(trackGuid) {
+  if (!trackGuid) {
+    return Promise.resolve([]);
+  }
+  if (state.fxCache[trackGuid]) {
+    return Promise.resolve(state.fxCache[trackGuid]);
+  }
+  return sendCommand({ action: "list_fx_params", track_guid: trackGuid }).then(function (response) {
+    var fx = (response.data && response.data.fx) || [];
+    state.fxCache[trackGuid] = fx;
+    return fx;
+  });
+}
+
+function inputGuidForRole(role) {
+  var config = (sessionUserSlice() && sessionUserSlice().config) || {};
+  if (role === "vocal") {
+    return config.vocal_input_guid || "";
+  }
+  return config.instrument_input_guid || "";
+}
+
+function outputChildrenTracks(role) {
+  var config = (sessionUserSlice() && sessionUserSlice().config) || {};
+  var folderGuid = role === "vocal" ? config.vocal_guid : config.instrument_guid;
+  var all = (state.data && state.data.tracks) || [];
+  var folders = (state.data && state.data.folder_tracks) || [];
+  var folder = null;
+  var i;
+  for (i = 0; i < folders.length; i++) {
+    if (folders[i].guid === folderGuid) {
+      folder = folders[i];
+      break;
+    }
+  }
+  if (!folder) {
+    return all.slice();
+  }
+  // Children are not explicitly flagged; offer all tracks for mapping flexibility.
+  return all.slice();
+}
+
+function renderControlMap() {
+  var draft = ensureDraftMap();
+  var html = "";
+  var i, control, role, fxMatch;
+
+  if (!els.gainMapList || !els.balanceMapList) {
+    return;
+  }
+
+  for (i = 0; i < draft.gain_controls.length; i++) {
+    control = draft.gain_controls[i];
+    role = control.role || "vocal";
+    fxMatch = control.fx_match || {};
+    html +=
+      '<li class="control-map-item" data-kind="gain" data-index="' +
+      i +
+      '">' +
+      '<label>Label<input type="text" data-field="label" value="' +
+      escapeHtml(control.label || "") +
+      '" /></label>' +
+      '<label>Role<select data-field="role">' +
+      '<option value="vocal"' +
+      (role === "vocal" ? " selected" : "") +
+      ">Vocal</option>" +
+      '<option value="instrument"' +
+      (role === "instrument" ? " selected" : "") +
+      ">Instrument</option>" +
+      "</select></label>" +
+      '<label>FX index<input type="number" min="0" data-field="fx_index" value="' +
+      escapeHtml(fxMatch.index != null ? fxMatch.index : 0) +
+      '" /></label>' +
+      '<label>FX name contains<input type="text" data-field="fx_name" value="' +
+      escapeHtml(fxMatch.name_contains || "") +
+      '" /></label>' +
+      '<button type="button" class="danger secondary" data-remove="1">Remove</button>' +
+      "</li>";
+  }
+  els.gainMapList.innerHTML = html || '<li class="hint">No gain controls mapped.</li>';
+
+  html = "";
+  for (i = 0; i < draft.balance_controls.length; i++) {
+    control = draft.balance_controls[i];
+    role = control.role || "vocal";
+    fxMatch = control.fx_match || {};
+    html +=
+      '<li class="control-map-item" data-kind="balance" data-index="' +
+      i +
+      '">' +
+      '<label>Label<input type="text" data-field="label" value="' +
+      escapeHtml(control.label || "") +
+      '" /></label>' +
+      '<label>Role<select data-field="role">' +
+      '<option value="vocal"' +
+      (role === "vocal" ? " selected" : "") +
+      ">Vocal</option>" +
+      '<option value="instrument"' +
+      (role === "instrument" ? " selected" : "") +
+      ">Instrument</option>" +
+      "</select></label>" +
+      '<label>Track<select data-field="track_guid">' +
+      trackOptionsHtml(outputChildrenTracks(role), control.track_guid) +
+      "</select></label>" +
+      '<label>FX index<input type="number" min="0" data-field="fx_index" value="' +
+      escapeHtml(fxMatch.index != null ? fxMatch.index : 0) +
+      '" /></label>' +
+      '<label>FX name contains<input type="text" data-field="fx_name" value="' +
+      escapeHtml(fxMatch.name_contains || "") +
+      '" /></label>' +
+      '<label>Param index<input type="number" min="0" data-field="param_index" value="' +
+      escapeHtml(
+        control.param_match && control.param_match.index != null ? control.param_match.index : 0
+      ) +
+      '" /></label>' +
+      '<label>Param name contains<input type="text" data-field="param_name" value="' +
+      escapeHtml((control.param_match && control.param_match.name_contains) || "") +
+      '" /></label>' +
+      '<button type="button" class="danger secondary" data-remove="1">Remove</button>' +
+      "</li>";
+  }
+  els.balanceMapList.innerHTML = html || '<li class="hint">No balance controls mapped.</li>';
+}
+
+function readControlMapFromDom() {
+  var draft = ensureDraftMap();
+  var items = document.querySelectorAll(".control-map-item");
+  var gain = [];
+  var balance = [];
+  var i, item, kind, control;
+
+  function field(el, name) {
+    var node = el.querySelector('[data-field="' + name + '"]');
+    return node ? node.value : "";
+  }
+
+  for (i = 0; i < items.length; i++) {
+    item = items[i];
+    kind = item.getAttribute("data-kind");
+    if (kind === "gain") {
+      control = {
+        id: draft.gain_controls[Number(item.getAttribute("data-index"))]
+          ? draft.gain_controls[Number(item.getAttribute("data-index"))].id
+          : newControlId("gain"),
+        role: field(item, "role") || "vocal",
+        label: field(item, "label") || "Gain",
+        fx_match: {
+          index: Number(field(item, "fx_index") || 0),
+          name_contains: field(item, "fx_name"),
+        },
+      };
+      gain.push(control);
+    } else if (kind === "balance") {
+      control = {
+        id: draft.balance_controls[Number(item.getAttribute("data-index"))]
+          ? draft.balance_controls[Number(item.getAttribute("data-index"))].id
+          : newControlId("balance"),
+        role: field(item, "role") || "vocal",
+        label: field(item, "label") || "Balance",
+        track_guid: field(item, "track_guid"),
+        fx_match: {
+          index: Number(field(item, "fx_index") || 0),
+          name_contains: field(item, "fx_name"),
+        },
+        param_match: {
+          index: Number(field(item, "param_index") || 0),
+          name_contains: field(item, "param_name"),
+        },
+      };
+      balance.push(control);
+    }
+  }
+
+  state.draftMap = { gain_controls: gain, balance_controls: balance };
+  return state.draftMap;
+}
+
+function renderLiveControls() {
+  var slice = sessionUserSlice();
+  var live = (slice && slice.live_controls) || {};
+  var gain = live.gain || [];
+  var balance = live.balance || [];
+  var html = "";
+  var i, control, j, preset, selected;
+
+  if (!els.liveGainControls || !els.liveBalanceControls) {
+    return;
+  }
+
+  for (i = 0; i < gain.length; i++) {
+    control = gain[i];
+    html +=
+      '<label class="live-control">' +
+      escapeHtml(control.label || control.id) +
+      '<select data-gain-id="' +
+      escapeHtml(control.id) +
+      '"' +
+      (control.resolved ? "" : " disabled") +
+      ">";
+    if (!control.presets || !control.presets.length) {
+      html +=
+        '<option value="' +
+        escapeHtml(control.preset || "") +
+        '" selected>' +
+        escapeHtml(control.preset || "(no presets)") +
+        "</option>";
+    } else {
+      for (j = 0; j < control.presets.length; j++) {
+        preset = control.presets[j];
+        selected = preset === control.preset ? " selected" : "";
+        html +=
+          '<option value="' +
+          escapeHtml(preset) +
+          '"' +
+          selected +
+          ">" +
+          escapeHtml(preset) +
+          "</option>";
+      }
+    }
+    html += "</select></label>";
+  }
+  els.liveGainControls.innerHTML = html;
+
+  html = "";
+  for (i = 0; i < balance.length; i++) {
+    control = balance[i];
+    html +=
+      '<label class="live-control">' +
+      escapeHtml(control.label || control.id) +
+      '<input type="range" min="0" max="1" step="0.001" data-balance-id="' +
+      escapeHtml(control.id) +
+      '" value="' +
+      (control.value != null ? control.value : 0) +
+      '"' +
+      (control.resolved ? "" : " disabled") +
+      " /></label>";
+  }
+  els.liveBalanceControls.innerHTML = html;
+
+  if (els.liveControlsEmpty) {
+    els.liveControlsEmpty.hidden = gain.length > 0 || balance.length > 0;
+  }
+}
+
+function runBridgeAction() {
+  var actionId = (state.data && state.data.bridge_action_id) || state.bridgeActionId;
+  if (!actionId) {
+    wwr_req("GET/PROJEXTSTATE/" + WEB_SECTION + "/bridge_action_id");
+    showMessage(COPY.toastBridgeMissing, false);
+    return;
+  }
+  wwr_req(String(actionId));
+  showMessage(COPY.toastBridgeStarted, true);
 }
 
 function renderMusicianSelect() {
@@ -704,6 +1071,9 @@ function switchMusician(userId) {
   setSessionUserId(userId);
   clearMessage();
   state.selectedName = "";
+  state.draftMap = null;
+  state._mapSignature = null;
+  state.fxCache = {};
   els.snapshotName.value = "";
   render();
 }
@@ -793,6 +1163,7 @@ function restoreSectionState() {
   var sections = [
     { el: els.sectionMusician, id: "musician" },
     { el: els.sectionTrackSetup, id: "trackSetup" },
+    { el: els.sectionLiveControls, id: "liveControls" },
     { el: els.sectionSnapshots, id: "snapshots" },
     { el: els.sectionDetails, id: "details" },
   ];
@@ -816,6 +1187,7 @@ function bindSectionPersistence() {
   var sections = [
     { el: els.sectionMusician, id: "musician" },
     { el: els.sectionTrackSetup, id: "trackSetup" },
+    { el: els.sectionLiveControls, id: "liveControls" },
     { el: els.sectionSnapshots, id: "snapshots" },
     { el: els.sectionDetails, id: "details" },
   ];
@@ -844,18 +1216,40 @@ function render() {
 
   var slice = sessionUserSlice();
   var config = (slice && slice.config) || {};
+  var mapSignature;
   renderMusicianSelect();
   renderTrackSelect(els.vocalTrack, state.data.folder_tracks, config.vocal_guid, state.data.tracks);
   renderTrackSelect(els.instrumentTrack, state.data.folder_tracks, config.instrument_guid, state.data.tracks);
   renderTrackSelect(els.monitorTrack, state.data.monitor_tracks, config.monitor_guid, state.data.tracks);
+  renderTrackSelect(els.vocalInputTrack, state.data.tracks, config.vocal_input_guid, state.data.tracks);
+  renderTrackSelect(
+    els.instrumentInputTrack,
+    state.data.tracks,
+    config.instrument_input_guid,
+    state.data.tracks
+  );
 
   els.projectMeta.textContent =
-    "Band member: " +
+    "Musician: " +
     getActiveUserLabel() +
     " · Project: " +
     state.data.project_name +
     " · Storage: " +
     ((slice && slice.storage_path) || "—");
+
+  mapSignature = JSON.stringify(((slice && slice.live_controls && slice.live_controls.map) || {}));
+  if (!state.draftMap) {
+    resetDraftMapFromState();
+    state._mapSignature = mapSignature;
+    renderControlMap();
+  } else if (state._mapSignature !== "local" && state._mapSignature !== mapSignature) {
+    resetDraftMapFromState();
+    state._mapSignature = mapSignature;
+    renderControlMap();
+  } else if (state._mapSignature !== "local") {
+    renderControlMap();
+  }
+  renderLiveControls();
   renderSnapshots();
   renderLiveFx();
 
@@ -998,6 +1392,119 @@ function bindEvents() {
   els.vocalTrack.onchange = onTrackConfigChanged;
   els.instrumentTrack.onchange = onTrackConfigChanged;
   els.monitorTrack.onchange = onTrackConfigChanged;
+  els.vocalInputTrack.onchange = onTrackConfigChanged;
+  els.instrumentInputTrack.onchange = onTrackConfigChanged;
+
+  els.runBridgeBtn.onclick = function () {
+    clearMessage();
+    runBridgeAction();
+  };
+
+  els.addGainControlBtn.onclick = function () {
+    var draft = readControlMapFromDom();
+    draft.gain_controls.push({
+      id: newControlId("gain"),
+      role: "vocal",
+      label: "Vocal input",
+      fx_match: { index: 0, name_contains: "" },
+    });
+    state.draftMap = draft;
+    state._mapSignature = "local";
+    renderControlMap();
+  };
+
+  els.addBalanceControlBtn.onclick = function () {
+    var draft = readControlMapFromDom();
+    draft.balance_controls.push({
+      id: newControlId("balance"),
+      role: "vocal",
+      label: "Balance",
+      track_guid: "",
+      fx_match: { index: 0, name_contains: "" },
+      param_match: { index: 0, name_contains: "" },
+    });
+    state.draftMap = draft;
+    state._mapSignature = "local";
+    renderControlMap();
+  };
+
+  els.saveControlMapBtn.onclick = function () {
+    var draft = readControlMapFromDom();
+    clearMessage();
+    sendCommand({
+      action: "set_control_map",
+      gain_controls: draft.gain_controls,
+      balance_controls: draft.balance_controls,
+    })
+      .then(function (response) {
+        state._mapSignature = null;
+        showMessage(response.message, true);
+        requestState();
+      })
+      .catch(function (err) {
+        showMessage(err.message, false);
+      });
+  };
+
+  els.gainMapList.onclick = function (event) {
+    var item = event.target.closest(".control-map-item");
+    var index;
+    if (!item || !event.target.getAttribute("data-remove")) {
+      return;
+    }
+    readControlMapFromDom();
+    index = Number(item.getAttribute("data-index"));
+    state.draftMap.gain_controls.splice(index, 1);
+    state._mapSignature = "local";
+    renderControlMap();
+  };
+
+  els.balanceMapList.onclick = function (event) {
+    var item = event.target.closest(".control-map-item");
+    var index;
+    if (!item || !event.target.getAttribute("data-remove")) {
+      return;
+    }
+    readControlMapFromDom();
+    index = Number(item.getAttribute("data-index"));
+    state.draftMap.balance_controls.splice(index, 1);
+    state._mapSignature = "local";
+    renderControlMap();
+  };
+
+  els.liveGainControls.onchange = function (event) {
+    var id = event.target.getAttribute("data-gain-id");
+    if (!id) {
+      return;
+    }
+    clearMessage();
+    sendCommand({
+      action: "set_gain_preset",
+      control_id: id,
+      preset: event.target.value,
+    })
+      .then(function (response) {
+        showMessage(response.message, true);
+        requestState();
+      })
+      .catch(function (err) {
+        showMessage(err.message, false);
+      });
+  };
+
+  els.liveBalanceControls.oninput = function (event) {
+    var id = event.target.getAttribute("data-balance-id");
+    if (!id) {
+      return;
+    }
+    sendCommand({
+      action: "set_balance_param",
+      control_id: id,
+      value: Number(event.target.value),
+    }).catch(function (err) {
+      showMessage(err.message, false);
+    });
+  };
 
   els.captureBtn.onclick = function () {
     var name = els.snapshotName.value.trim();
